@@ -1,0 +1,27 @@
+groups:
+  - name: warehouse
+    rules:
+      - alert: WarehouseConsumerLag
+        expr: sum(consumer_lag{job="lag-exporter"}) > 20
+        for: 15s
+        labels: {severity: warning}
+        annotations:
+          summary: Warehouse consumer is more than 20 events behind
+      - alert: WarehouseConsumerDown
+        expr: up{job="consumer"} == 0
+        for: 15s
+        labels: {severity: critical}
+        annotations:
+          summary: Warehouse consumer cannot be scraped
+      - alert: WarehouseCassandraWriteErrors
+        expr: increase(cassandra_write_errors_total{job="consumer"}[1m]) > 0
+        for: 0s
+        labels: {severity: warning}
+        annotations:
+          summary: Cassandra write errors detected
+      - alert: WarehouseLagCollectionFailed
+        expr: lag_collection_success{job="lag-exporter"} == 0 or up{job="lag-exporter"} == 0
+        for: 15s
+        labels: {severity: warning}
+        annotations:
+          summary: Kafka lag cannot be measured

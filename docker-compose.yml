@@ -1,0 +1,174 @@
+name: smart-warehouse-dz6
+
+x-app: &app
+  build: .
+  image: smart-warehouse-dz6:local
+  environment: &app-env
+    KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    SCHEMA_REGISTRY_URL: http://schema-registry:8081
+    CASSANDRA_HOSTS: cassandra-1,cassandra-2,cassandra-3
+
+x-cassandra: &cassandra
+  image: cassandra:4.1.7
+  restart: unless-stopped
+  environment: &cassandra-env
+    CASSANDRA_CLUSTER_NAME: warehouse-cluster
+    CASSANDRA_SEEDS: cassandra-1
+    CASSANDRA_DC: dc1
+    CASSANDRA_RACK: rack1
+    CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+    CASSANDRA_NUM_TOKENS: 16
+    MAX_HEAP_SIZE: 768M
+    HEAP_NEWSIZE: 192M
+  healthcheck:
+    test: ["CMD-SHELL", "cqlsh -e 'SELECT release_version FROM system.local' >/dev/null 2>&1"]
+    interval: 20s
+    timeout: 15s
+    retries: 40
+    start_period: 60s
+  stop_grace_period: 60s
+
+services:
+  kafka:
+    image: confluentinc/cp-kafka:7.7.1
+    restart: unless-stopped
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_NUM_PARTITIONS: 1
+      KAFKA_LOG_RETENTION_HOURS: -1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    volumes: [kafka-data:/var/lib/kafka/data]
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "kafka:29092", "--list"]
+      interval: 15s
+      timeout: 10s
+      retries: 30
+
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.7.1
+    restart: unless-stopped
+    depends_on:
+      kafka: {condition: service_healthy}
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:29092
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_HEAP_OPTS: -Xms128m -Xmx256m
+      SCHEMA_REGISTRY_SCHEMA_COMPATIBILITY_LEVEL: backward
+    ports: ["127.0.0.1:8081:8081"]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/subjects"]
+      interval: 15s
+      timeout: 5s
+      retries: 30
+
+  cassandra-1:
+    <<: *cassandra
+    container_name: cassandra-1
+    volumes: [cassandra-1-data:/var/lib/cassandra]
+
+  cassandra-2:
+    <<: *cassandra
+    container_name: cassandra-2
+    depends_on:
+      cassandra-1: {condition: service_healthy}
+    volumes: [cassandra-2-data:/var/lib/cassandra]
+
+  cassandra-3:
+    <<: *cassandra
+    container_name: cassandra-3
+    depends_on:
+      cassandra-2: {condition: service_healthy}
+    volumes: [cassandra-3-data:/var/lib/cassandra]
+
+  init:
+    <<: *app
+    command: python -m app.init
+    depends_on:
+      schema-registry: {condition: service_healthy}
+      cassandra-1: {condition: service_healthy}
+      cassandra-2: {condition: service_healthy}
+      cassandra-3: {condition: service_healthy}
+
+  consumer:
+    <<: *app
+    container_name: warehouse-consumer
+    command: python -m app.consumer
+    restart: unless-stopped
+    depends_on:
+      init: {condition: service_completed_successfully}
+    ports: ["127.0.0.1:8000:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=20)"]
+      interval: 15s
+      timeout: 25s
+      retries: 15
+      start_period: 30s
+
+  wms:
+    <<: *app
+    command: python -m app.wms serve
+    restart: unless-stopped
+    depends_on:
+      init: {condition: service_completed_successfully}
+    ports: ["127.0.0.1:8082:8082"]
+
+  lag-exporter:
+    <<: *app
+    command: python -m app.monitoring
+    restart: unless-stopped
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    ports: ["127.0.0.1:9090:9090"]
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: warehouse-demo
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["127.0.0.1:3000:3000"]
+
+  tests:
+    <<: *app
+    profiles: [test]
+    environment:
+      <<: *app-env
+      WAREHOUSE_E2E: "1"
+    command: python -m unittest discover -s tests -p test_*.py -v
+    depends_on:
+      consumer: {condition: service_healthy}
+
+volumes:
+  kafka-data:
+  cassandra-1-data:
+  cassandra-2-data:
+  cassandra-3-data:
+  prometheus-data:
+  grafana-data:
